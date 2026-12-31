@@ -142,3 +142,22 @@ class NetworkTests(BrokerFixture):
         self.alpha.job_seconds = 0
         self.send(3)
         self.verify("queue drained")
+
+    def test_retry_after_lost_reply(self):
+        self.link.profile = Profile(pause_replies=True)
+        self.assertTrue(self.sender.send_command("alpha", "echo 47"))
+        key = self.sender.last_command_id
+        self.until(lambda: self.alpha.completed.qsize() == 1, "original job")
+        self.disconnect_alpha()
+        self.assertTrue(self.results.empty())
+        self.link.profile = Profile()
+        self.ready()
+        self.assertTrue(self.sender.send_command("alpha", "echo 47", command_id=key))
+        _, raw = self.results.get(timeout=5)
+        row = json.loads(raw)
+        self.assertEqual((row["command_id"], row["output"]), (key, "47\n"))
+        self.assertEqual(self.alpha.completed.qsize(), 1)
+        self.assertTrue(self.sender.send_command("alpha", "echo 47"))
+        _, raw = self.results.get(timeout=5)
+        self.assertNotEqual(json.loads(raw)["command_id"], key)
+        self.assertEqual(self.alpha.completed.qsize(), 2)

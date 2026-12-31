@@ -1,4 +1,4 @@
-from colorama import Fore, Style, init
+from colorama import Fore, init
 
 # Initialize colorama
 init(autoreset=True)
@@ -12,22 +12,21 @@ def enable_color_logging(enable: bool):
     use_color = enable
 
 
-def log_info(message: str):
-    if use_color:
-        print(Fore.GREEN + message)
-    else:
+def write(message: str):
+    try:
         print(message)
+    except (OSError, ValueError):
+        # A closed or unencodable log stream must not stop an MQTT worker.
+        pass
+
+
+def log_info(message: str):
+    write(Fore.GREEN + message if use_color else message)
 
 
 def log_warning(message: str):
-    if use_color:
-        print(Fore.YELLOW + message)
-    else:
-        print(message)
+    write(Fore.YELLOW + message if use_color else message)
 
 
 def log_error(message: str):
-    if use_color:
-        print(Fore.RED + message)
-    else:
-        print(message)
+    write(Fore.RED + message if use_color else message)

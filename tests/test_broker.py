@@ -7,9 +7,11 @@ import json
 import multiprocessing
 import os
 import re
+import tempfile
 import time
 import unittest
 from collections import Counter
+from pathlib import Path
 from queue import Queue
 from uuid import uuid4
 
@@ -42,7 +44,7 @@ class EchoOnlySUT(SUT):
     def _execute(self, command):
         # Only run numbered test probes, even if another local client publishes.
         if not re.fullmatch(r"echo [0-9]+", command):
-            return "", "Unexpected command"
+            return "", "Unexpected command", None, "failed"
         return super()._execute(command)
 
 
@@ -75,7 +77,19 @@ class BrokerFixture(unittest.TestCase):
 
     def start_operator(self):
         self.op = Operator(
-            "127.0.0.1", self.port, *self.topics, 0, {}, False, False, True, False, False, "", True
+            "127.0.0.1",
+            self.port,
+            *self.topics,
+            0,
+            {},
+            False,
+            False,
+            True,
+            False,
+            False,
+            "",
+            True,
+            broadcast_path=self.workdir / "broadcasts.sqlite3",
         )
         client = self.op._client
         client.connect("127.0.0.1", self.port)
@@ -89,6 +103,7 @@ class BrokerFixture(unittest.TestCase):
         client.loop_stop()
 
     def setUp(self):
+        self.workdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.log = io.StringIO()
         self.enterContext(contextlib.redirect_stdout(self.log))
         self.start_broker()
@@ -104,6 +119,7 @@ class BrokerFixture(unittest.TestCase):
         self.nodes = {}
         for name in ("alpha", "beta"):
             node = self.make_node(name)
+            node._ledger_path = self.workdir / f"{name}.sqlite3"
             self.nodes[name] = node
             node.run()
             self.addCleanup(node.stop)

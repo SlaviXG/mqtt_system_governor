@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -60,7 +61,17 @@ def fake_client():
 
 def node(jsonify=True, timeout=1):
     obj = SUT(
-        "a", "localhost", 1883, "cmd", "out", "reg", "ack", jsonify, False, command_timeout=timeout
+        "a",
+        "localhost",
+        1883,
+        "cmd",
+        "out",
+        "reg",
+        "ack",
+        jsonify,
+        False,
+        command_timeout=timeout,
+        ledger_path=":memory:",
     )
     obj._client = fake_client()
     return obj
@@ -68,6 +79,8 @@ def node(jsonify=True, timeout=1):
 
 class GovernorTests(unittest.TestCase):
     def setUp(self):
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.broadcast_path = temp / "broadcasts.db"
         self.log = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
     def test_entrypoints(self):
@@ -94,7 +107,11 @@ class GovernorTests(unittest.TestCase):
         for loader_json in (True, False):
             for wire_json in (True, False):
                 with self.subTest(loader=loader_json, wire=wire_json):
-                    obj = operator(jsonify=wire_json, loader_jsonify=loader_json)
+                    obj = operator(
+                        jsonify=wire_json,
+                        loader_jsonify=loader_json,
+                        broadcast_path=self.broadcast_path,
+                    )
                     obj._clients.update(["a", "b"])
                     cmd = "echo hello | cat"
                     obj.handle_command_loader(encode_command("ALL", cmd, loader_json))
@@ -106,7 +123,7 @@ class GovernorTests(unittest.TestCase):
                     sut = node(wire_json)
                     for call in calls:
                         sut.on_message(sut._client, None, message(*call.args))
-                    self.assertEqual(sut._command_queue.get_nowait(), cmd)
+                    self.assertEqual(sut._command_queue.get_nowait()[1], cmd)
                     self.assertTrue(sut._command_queue.empty())
 
     def test_malformed_then_valid(self):
@@ -136,7 +153,7 @@ class GovernorTests(unittest.TestCase):
             valid = encode_command("a", "echo 1", use_json)
             obj.on_message(obj._client, None, message("load", valid))
             sut.on_message(sut._client, None, message("cmd", valid))
-            self.assertEqual(sut._command_queue.get_nowait(), "echo 1")
+            self.assertEqual(sut._command_queue.get_nowait()[1], "echo 1")
             self.assertEqual(obj._client.publish.call_count, 1)
 
     def test_feedback_io_and_encoding_errors(self):
@@ -178,6 +195,7 @@ class GovernorTests(unittest.TestCase):
         commands = [
             json.loads(c.args[1]) for c in obj._client.publish.call_args_list if c.args[0] == "cmd"
         ]
+        self.assertEqual(len({job.pop("command_id") for job in commands}), 2)
         self.assertEqual(commands, [{"client_id": "a", "command": c} for c in ("one", "two")])
 
     def test_rejected_publish(self):
@@ -212,7 +230,7 @@ class GovernorTests(unittest.TestCase):
         self.assertFalse(sut._worker_thread.is_alive())
 
     def test_invalid_timeout(self):
-        for value in (0, -1, float("nan"), float("inf")):
+        for value in (0, -1, float("nan"), float("inf"), 1e8):
             with self.assertRaises(ValueError):
                 node(timeout=value)
 
@@ -228,8 +246,8 @@ class GovernorTests(unittest.TestCase):
         sut._client.publish.side_effect = feedback
         sut.run()
         try:
-            sut._command_queue.put("sleep 5 & wait")
-            sut._command_queue.put("echo next")
+            sut._command_queue.put(("0", "sleep 5 & wait"))
+            sut._command_queue.put(("1", "echo next"))
             self.assertIn("timed out", responses.get(timeout=2)["error"])
             self.assertEqual(responses.get(timeout=1)["output"], "next\n")
         finally:
@@ -239,7 +257,7 @@ class GovernorTests(unittest.TestCase):
     def test_stop_interrupts_active_command(self):
         sut = node(timeout=20)
         sut.run()
-        sut._command_queue.put("sleep 5")
+        sut._command_queue.put(("2", "sleep 5"))
         try:
             deadline = time.monotonic() + 1
             while sut._process is None and time.monotonic() < deadline:

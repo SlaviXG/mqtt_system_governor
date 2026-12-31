@@ -6,7 +6,8 @@ import time
 
 import paho.mqtt.client as mqtt
 
-from mqtt_common import encode_command, publish
+import color_log
+from mqtt_common import encode_command, publish, request_id
 
 
 class BaseCommander:
@@ -15,37 +16,39 @@ class BaseCommander:
                  port,
                  command_loader_topic,
                  response_topic,
-                 jsonify):
+                 jsonify, *, feedback_jsonify=None):
+        self.last_command_id = None
         self._broker = broker
         self._port = port
         self._command_loader_topic = command_loader_topic
         self._response_topic = response_topic
         self._jsonify = jsonify
+        self._feedback_jsonify = jsonify if feedback_jsonify is None else feedback_jsonify
         self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         self._client.on_connect = self.on_connect
         self._client.on_message = self.on_message
 
     def on_connect(self, client, userdata, flags, rc, properties=None):
         if rc != 0:
-            print(f"Connection failed with code {rc}")
+            color_log.write(f"Connection failed with code {rc}")
             return
-        print(f"Connected with result code {rc}")
+        color_log.write(f"Connected with result code {rc}")
         self._client.subscribe(self._response_topic)
 
     def on_message(self, client, userdata, msg):
         try:
             feedback = msg.payload.decode()
         except UnicodeDecodeError as exc:
-            print(f"Ignoring invalid feedback: {exc}")
+            color_log.write(f"Ignoring invalid feedback: {exc}")
             return
-        if self._jsonify:
+        if self._feedback_jsonify:
             try:
                 feedback = json.loads(feedback)
-                print(f"Received feedback:\n{json.dumps(feedback, indent=2)}")
+                color_log.write(f"Received feedback:\n{json.dumps(feedback, indent=2)}")
             except (ValueError, RecursionError) as e:
-                print(f"Failed to decode JSON feedback: {e}\nRaw feedback: {feedback}")
+                color_log.write(f"Failed to decode JSON feedback: {e}\nRaw feedback: {feedback}")
         else:
-            print(f"Received feedback:\n{feedback}")
+            color_log.write(f"Received feedback:\n{feedback}")
 
     def connect(self):
         self._client.connect(self._broker, self._port, keepalive=60)
@@ -55,13 +58,16 @@ class BaseCommander:
         self._client.disconnect()
         self._client.loop_stop()
 
-    def send_command(self, client_id, command):
+    def send_command(self, client_id, command, *, command_id=None):
+        """Reuse command_id only when retrying the same logical request."""
         if client_id.lower() == 'all':
             client_id = 'all'
-        message = encode_command(client_id, command, self._jsonify)
+        key = request_id(command_id)
+        message = encode_command(client_id, command, self._jsonify, key)
+        self.last_command_id = key
         if not publish(self._client, self._command_loader_topic, message):
             return False
-        print(f"Queued command for {client_id}: {command}")
+        color_log.write(f"Queued command for {client_id} [{key}]: {command}")
         return True
 
 
@@ -74,7 +80,9 @@ def init_commander(config_path: os.path) -> BaseCommander:
     response_topic = config['mqtt']['response_topic']
     jsonify = config.getboolean('commander', 'jsonify')
 
-    return BaseCommander(broker, port, command_loader_topic, response_topic, jsonify)
+    feedback_jsonify = config.getboolean('operator', 'jsonify', fallback=jsonify)
+    return BaseCommander(broker, port, command_loader_topic, response_topic, jsonify,
+                         feedback_jsonify=feedback_jsonify)
 
 
 if __name__ == '__main__':
@@ -85,13 +93,25 @@ if __name__ == '__main__':
     commander = init_commander(args.config)
     commander.connect()
 
+    previous = None
     try:
         while True:
-            client_id = input("Enter the client ID (or 'all' to send to all clients): ")
+            client_id = input("Enter client ID, 'all', or ':retry' for the last request: ")
+            if client_id == ':retry':
+                if previous:
+                    commander.send_command(*previous, command_id=commander.last_command_id)
+                else:
+                    color_log.write("No previous request")
+                continue
             command = input("Enter the command to send: ")
-            commander.send_command(client_id, command)
+            try:
+                commander.send_command(client_id, command)
+            except ValueError as exc:
+                color_log.write(f"Invalid request: {exc}")
+                continue
+            previous = (client_id, command)
             time.sleep(1)  # Add a small delay to ensure commands are processed
     except KeyboardInterrupt:
-        print("Exiting...")
+        color_log.write("Exiting...")
     finally:
         commander.disconnect()

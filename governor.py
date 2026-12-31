@@ -1,13 +1,21 @@
 import argparse
 import configparser
 import os
+import sqlite3
 import time
 from threading import Event, Lock
 
 import paho.mqtt.client as mqtt
 
 import color_log
-from mqtt_common import decode_command, encode_command, publish
+from command_ledger import broadcast_targets, storage_path
+from mqtt_common import (
+    decode_request,
+    encode_command,
+    publish,
+    request_id,
+    validate_device,
+)
 
 
 class Operator:
@@ -28,7 +36,7 @@ class Operator:
                  save_feedback: bool,
                  feedback_file: str,
                  receive_commands: bool,
-                 *args, loader_jsonify=True, **kwargs):
+                 *args, loader_jsonify=True, broadcast_path=".mqtt-broadcasts.sqlite3", **kwargs):
         super().__init__(*args, **kwargs)
         self._broker = broker
         self._port = port
@@ -54,6 +62,9 @@ class Operator:
         self._lock = Lock()
         self._first_registration = Event()
         self._loader_jsonify = loader_jsonify
+        self._broadcast_path = storage_path(broadcast_path)
+        if self._broadcast_path == ":memory:":
+            raise ValueError("broadcast_path requires a persistent file")
 
     def on_connect(self, client, userdata, flags, rc, properties=None):
         if rc != 0:
@@ -74,7 +85,10 @@ class Operator:
             return
 
         if topic == self._registration_topic:
-            if not payload.strip():
+            try:
+                validate_device(payload)
+            except ValueError as exc:
+                color_log.log_error(f"Ignoring registration: {exc}")
                 return
             with self._lock:
                 new = payload not in self._clients
@@ -96,30 +110,40 @@ class Operator:
 
     def handle_command_loader(self, payload):
         try:
-            client_id, command = decode_command(payload, self._loader_jsonify)
+            client_id, command, key = decode_request(payload, self._loader_jsonify)
         except (ValueError, RecursionError) as exc:
             color_log.log_error(f"Ignoring invalid command: {exc}")
             return
         if client_id.lower() == 'all':
-            self.send_command_to_all_clients(command)
+            self.send_command_to_all_clients(command, key)
         else:
-            self.send_command_to_client(client_id, command)
+            self.send_command_to_client(client_id, command, key)
 
     def _client_snapshot(self):
         with self._lock:
             return tuple(self._clients)
 
-    def send_command_to_all_clients(self, command):
-        clients = self._client_snapshot()
+    def send_command_to_all_clients(self, command, command_id=None):
+        key = request_id(command_id)
+        try:
+            clients = broadcast_targets(self._broadcast_path, key, command, self._client_snapshot())
+        except (sqlite3.Error, ValueError, TypeError, RecursionError) as exc:
+            color_log.log_error(f"Broadcast skipped: {exc}")
+            return
         if not clients:
             color_log.log_warning("No registered clients, command skipped")
         for client_id in clients:
-            self.send_command_to_client(client_id, command)
+            self.send_command_to_client(client_id, command, key)
 
-    def send_command_to_client(self, client_id, command):
-        message = encode_command(client_id, command, self._jsonify)
+    def send_command_to_client(self, client_id, command, command_id=None):
+        key = request_id(command_id)
+        try:
+            message = encode_command(client_id, command, self._jsonify, key)
+        except ValueError as exc:
+            color_log.log_error(f"Cannot encode command: {exc}")
+            return
         if publish(self._client, self._command_topic, message):
-            color_log.log_warning(f"Queued command for {client_id}: {command}")
+            color_log.log_warning(f"Queued command for {client_id} [{key}]: {command}")
 
     def save_feedback_to_file(self, feedback: str):
         with open(self._feedback_file, 'a', encoding='utf-8') as f:
@@ -187,6 +211,7 @@ if __name__ == '__main__':
     feedback_file = config['operator']['feedback_file']
     receive_commands = config.getboolean('operator', 'receive_commands')
     pipelines = {k: v for k, v in config['operator'].items() if k.startswith('pipeline')}
+    broadcast_path = config.get("operator", "broadcast_path", fallback=".mqtt-broadcasts.sqlite3")
     operator = Operator(broker,
                         port,
                         command_topic,
@@ -203,5 +228,6 @@ if __name__ == '__main__':
                         save_feedback,
                         feedback_file,
                         receive_commands,
+                        broadcast_path=storage_path(broadcast_path, args.config),
                         loader_jsonify=config.getboolean('commander', 'jsonify', fallback=True))
     operator.run()

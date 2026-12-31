@@ -1,5 +1,5 @@
-import json
 import configparser
+import json
 
 
 def parse_feedback(file_path: str):
@@ -18,6 +18,9 @@ def display_feedback(feedback_entries):
     for entry in feedback_entries:
         print(f"Client ID: {entry['client_id']}")
         print(f"Command: {entry['command']}")
+        if "command_id" in entry:
+            print(f"Command ID: {entry['command_id']}")
+            print(f"Status: {entry['status']} (exit code {entry['exit_code']})")
         print(f"Start Time: {entry['start_time']}")
         print(f"End Time: {entry['end_time']}")
         print(f"Output: {entry['output']}")

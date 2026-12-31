@@ -1,9 +1,9 @@
 import argparse
 import configparser
 import json
-import math
 import os
 import signal
+import sqlite3
 import subprocess
 import time
 from queue import Queue
@@ -12,7 +12,8 @@ from threading import Event, Lock, Thread
 import paho.mqtt.client as mqtt
 
 import color_log
-from mqtt_common import decode_command, publish
+from command_ledger import Ledger, storage_path
+from mqtt_common import decode_request, publish, request_id, validate_device
 
 
 class SUT:
@@ -25,10 +26,13 @@ class SUT:
                  ack_topic: str,
                  jsonify: bool,
                  colorlog: bool,
-                 *args, command_timeout=300, **kwargs):
+                 *args, command_timeout=300, ledger_path=".mqtt-governor.sqlite3", **kwargs):
         super().__init__(*args, **kwargs)
-        if not math.isfinite(command_timeout) or command_timeout <= 0:
-            raise ValueError("command_timeout must be positive and finite")
+        validate_device(client_id)
+        # Leave room for rounding in the signed 32-bit millisecond poll timeout.
+        if not 0 < command_timeout <= 2147483:
+            raise ValueError("command_timeout must be in (0, 2147483] seconds")
+        self._ledger_path = storage_path(ledger_path)
         self._command_timeout = command_timeout
         self._client_id = client_id
         self._broker = broker
@@ -48,7 +52,9 @@ class SUT:
         self._ack_received = Event()
 
         self._registration_due = Event()
+        self._admission = Lock()
         self._process_lock = Lock()
+        self._interrupted = False
         self._process = None
         self._worker_thread = Thread(target=self._process_commands)
         self._registration_thread = Thread(target=self._send_registration)
@@ -72,14 +78,18 @@ class SUT:
                 return
             if msg.topic != self._command_topic:
                 return
-            msg_client_id, command = decode_command(message, self._jsonify)
+            msg_client_id, command, key = decode_request(message, self._jsonify)
         except (ValueError, RecursionError) as exc:
             color_log.log_error(f"Ignoring invalid message on {msg.topic}: {exc}")
             return
 
-        if msg_client_id == self._client_id and not self._stop_event.is_set():
-            self._command_queue.put(command)
-            color_log.log_warning(f"Queued for {self._client_id}: {command} "
+        if msg_client_id == self._client_id:
+            key = request_id(key)
+            with self._admission:
+                if self._stop_event.is_set():
+                    return
+                self._command_queue.put((key, command))
+            color_log.log_warning(f"Queued for {self._client_id} [{key}]: {command} "
                                   f"(pending: {self._command_queue.qsize()})")
 
     RETRY_SECONDS = 5
@@ -115,7 +125,7 @@ class SUT:
     def _execute(self, command):
         with self._process_lock:
             if self._stop_event.is_set():
-                return "", "Stopped"
+                return "", "Stopped", None, "cancelled"
             self._process = process = subprocess.Popen(
                 command, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, errors="replace",
@@ -123,43 +133,85 @@ class SUT:
         try:
             with process:
                 try:
-                    return process.communicate(timeout=self._command_timeout)
+                    output, error = process.communicate(timeout=self._command_timeout)
+                    code = process.returncode
+                    with self._process_lock:
+                        if self._interrupted:
+                            return output, "Interrupted by shutdown", None, "cancelled"
+                    if code != 0 and not error:
+                        error = f"Command exited with status {code}"
+                    return output, error, code, "succeeded" if code == 0 else "failed"
                 except subprocess.TimeoutExpired:
                     self._kill_process(process)
                     process.wait()
-                    return "", f"Command timed out after {self._command_timeout:g} seconds"
+                    return "", f"Command timed out after {self._command_timeout:g} seconds", None, "timed_out"
         finally:
             with self._process_lock:
                 self._process = None
 
+    def _result(self, key, command, status, error, *, output="", code=None, start=None):
+        return {
+            "client_id": self._client_id, "command_id": key, "command": command,
+            "start_time": str(start) if start is not None else None,
+            "end_time": str(time.time()) if start is not None else None,
+            "output": output, "error": error or "None", "exit_code": code, "status": status,
+        }
+
+    def _handle_job(self, ledger, key, command):
+        action, cached = ledger.reserve(self._client_id, key, command)
+        if action == "replay":
+            return cached
+        if action == "conflict":
+            return self._result(key, command, action, "ID already used for another command")
+        if action != "start":
+            return self._result(key, command, "unknown", "Reserved with no recorded result")
+        if self._stop_event.is_set():
+            result = self._result(key, command, "cancelled", "Stopped before execution")
+            ledger.finish(self._client_id, key, result)
+            return result
+        color_log.log_info(f"Executing command [{key}]: {command}")
+        start = time.time()
+        try:
+            output, error, code, status = self._execute(command)
+        except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+            output, error, code, status = "", f"Failed to execute command: {exc}", None, "failed"
+        result = self._result(key, command, status, error, output=output, code=code, start=start)
+        ledger.finish(self._client_id, key, result)
+        return result
+
+    def _publish_result(self, result):
+        if self._jsonify:
+            payload = json.dumps(result)
+        else:
+            payload = (
+                "Client: {client_id}\nCommand ID: {command_id}\nCommand: {command}\n"
+                "Start Time: {start_time}\nEnd Time: {end_time}\n"
+                "Status: {status}\nExit Code: {exit_code}\nOutput: {output}\nError: {error}"
+            ).format(**result)
+        publish(self._client, self._response_topic, payload)
+
     def _process_commands(self):
-        while True:
-            command = self._command_queue.get()
-            try:
-                if command is None or self._stop_event.is_set():
-                    return
-                color_log.log_info(f"Executing command: {command}")
-                start = time.time()
+        ledger = None
+        try:
+            while True:
+                item = self._command_queue.get()
                 try:
-                    output, error = self._execute(command)
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    output, error = "", f"Failed to execute command: {exc}"
-                end = time.time()
-                if self._jsonify:
-                    feedback = json.dumps({
-                        "client_id": self._client_id, "command": command,
-                        "start_time": str(start), "end_time": str(end),
-                        "output": output, "error": error or "None",
-                    })
-                else:
-                    feedback = (
-                        f"Client: {self._client_id}\nCommand: {command}\n"
-                        f"Start Time: {start}\nEnd Time: {end}\n"
-                        f"Output: {output}\nError: {error or 'None'}"
-                    )
-                publish(self._client, self._response_topic, feedback)
-            finally:
-                self._command_queue.task_done()
+                    if item is None:
+                        return
+                    key, command = item
+                    try:
+                        if ledger is None:
+                            ledger = Ledger(self._ledger_path)
+                        result = self._handle_job(ledger, key, command)
+                    except sqlite3.Error as exc:
+                        color_log.log_error(f"Command ledger error: {exc}")
+                        result = self._result(key, command, "unknown", "Ledger unavailable")
+                    self._publish_result(result)
+                finally:
+                    self._command_queue.task_done()
+        finally:
+            if ledger is not None:
+                ledger.close()
 
     def run(self):
         color_log.log_info(f"Attempting to connect to broker at {self._broker}:{self._port}")
@@ -169,11 +221,16 @@ class SUT:
         self._registration_thread.start()
 
     def stop(self):
-        self._stop_event.set()
-        self._registration_due.set()
-        self._command_queue.put(None)
+        with self._admission:
+            if self._stop_event.is_set():
+                return
+            self._stop_event.set()
+            self._registration_due.set()
+            if self._worker_thread.is_alive():
+                self._command_queue.put(None)
         with self._process_lock:
-            if self._process is not None:
+            if self._process is not None and self._process.poll() is None:
+                self._interrupted = True
                 self._kill_process(self._process)
         for thread in (self._worker_thread, self._registration_thread):
             if thread.is_alive():
@@ -199,8 +256,9 @@ if __name__ == '__main__':
     colorlog = config.getboolean('operator', 'colorlog')
     client_id = os.getenv('CLIENT_ID') or 'client1'  # Default to 'client1' if CLIENT_ID not set
     timeout = config.getfloat('sut', 'command_timeout', fallback=300)
+    ledger_path = config.get('sut', 'ledger_path', fallback='.mqtt-governor.sqlite3')
     sut = SUT(client_id, broker, port, command_topic, response_topic, registration_topic,
-              ack_topic, jsonify, colorlog, command_timeout=timeout)
+              ack_topic, jsonify, colorlog, command_timeout=timeout, ledger_path=storage_path(ledger_path, args.config))
     try:
         sut.run()
         sut._stop_event.wait()
