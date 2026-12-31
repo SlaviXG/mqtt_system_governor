@@ -78,20 +78,9 @@ Install the dependencies below and restart all three roles to use registration r
 
 ## Diagnosing missing feedback
 
-1. Check the commander, operator and SUT logs in that order. A queued publish means
-   Paho accepted the message locally. MQTT QoS 0 can lose messages around outages.
-   Check feedback before resending a command with side effects. There is no automatic replay.
-2. If a direct command works and `all` does not, check the operator's registered
-   clients. The operator keeps this list in memory. Each SUT registers on connection
-   and refreshes within 15 seconds while connected. Repeated registrations get a
-   fresh ACK. Allow for the refresh after restarting the operator. The list can also
-   include offline clients.
-3. If the SUT logs queued commands but no result, check its current command and
-   pending count. Each SUT runs one job at a time. The example pipelines schedule
-   thirteen 60-second loads per SUT, so a later command can wait about 13 minutes.
-   Pipeline delays space out publications and do not wait for completion.
-4. Give each running SUT its own `CLIENT_ID`. The default is `client1`.
-   Check for publish failures, rejected messages and feedback file errors in the logs.
+[Trace a missing reply](mqtt-command-no-reply.md) through the commander, operator
+and worker logs. Check the current job and pending count before repeating a command.
+Each SUT needs a unique `CLIENT_ID`, which defaults to `client1`.
 
 ## Configuration Guide
 This guide explains how to set up the configuration file (`config.ini`) and what each configuration option does.

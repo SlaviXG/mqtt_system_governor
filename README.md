@@ -67,7 +67,7 @@ a 60-second `stress-ng` load. Pipeline mode is off by default. Review the
 ## Troubleshooting and verification
 
 - [Upgrading from operator.py](docs/usage.md#upgrading)
-- [Diagnosing missing feedback](docs/usage.md#diagnosing-missing-feedback)
+- [MQTT command sent but no reply? Check whether the job ran](docs/mqtt-command-no-reply.md)
 - [Regression tests, network profiles and measured results](docs/testing.md)
 
 ## Project index
