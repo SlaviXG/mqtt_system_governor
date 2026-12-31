@@ -5,15 +5,20 @@ on each of the connected clients (subscribers), primarily used for measuring sys
 The special feature in this application is the opportunity to build and run pipelines (sequences of terminal
 commands that get executed on client systems).
 
-## Prerequisites
+## Upgrading
+
+The operator entry point is now `python governor.py`. Update launch scripts and remove
+any leftover copy of `operator.py` from the application directory. That name shadows
+Python's standard library and can prevent all three programs from starting.
+Install the dependencies below and restart all three roles to use registration refresh.
 
 ## Prerequisites
 
 - **Operating System**: Linux (Debian-based distributions recommended for compatibility with `cpufreq-set` and `stress-ng` 
    commands (as in example), but generally make sure that all the commands are compatible with executing system.)
-- **Python 3.x**
+- **Python 3** (tested on 3.12)
 - **Python Libraries**: 
-  - `paho-mqtt` library
+  - `paho-mqtt` 2.x
   - `colorama` library
 - **MQTT Broker**: Ensure you have an MQTT broker running, such as Mosquitto.
 
@@ -27,7 +32,7 @@ commands that get executed on client systems).
 
 2. **Install the Required Python Packages:**
    ```bash
-   pip install paho-mqtt colorama
+   python -m pip install -r requirements.txt
    ```
    
 3. **Set Up the MQTT Broker:** <br>
@@ -41,23 +46,11 @@ commands that get executed on client systems).
    sudo systemctl start mosquitto
    ```
    
-   By default, Mosquitto may only listen on the loopback interface (localhost). You need to configure it to listen on all interfaces.
-   Edit the Mosquitto configuration file (usually located at /etc/mosquitto/mosquitto.conf or /etc/mosquitto/conf.d/default.conf) and add the following line:
-   ```yaml
-   listener 1883
-   allow_anonymous true
-   ```
+   For local testing keep the broker on loopback. The SUT runs shell commands as
+   its OS user. Anyone who can publish commands or command-loader messages can direct
+   that execution. Use only an isolated, trusted lab with restricted broker access.
+   Do not expose an anonymous listener to a network.
 
-   **Restart the Mosquitto service to apply the changes:**
-   ```bash
-   sudo systemctl restart mosquitto
-   ```   
-   
-   **Open the MQTT Port on the Broker:**
-   ```bash
-   sudo ufw allow 1883
-   ```
-   
    ### For Windows:
 
    [Mosquitto download link.](https://mosquitto.org/download/)
@@ -65,8 +58,8 @@ commands that get executed on client systems).
 ## Running the example
 1. **Run client machines**
    ```bash
-   export MQTT_BROKER=<MQTT_BROKER_IP_ADDRESS>
-   export CLIENT_ID=<client1,2,...>
+   export MQTT_BROKER=localhost
+   export CLIENT_ID=client1
    python sut.py
    ```
    (Different IDs for different clients should be used)
@@ -76,8 +69,25 @@ commands that get executed on client systems).
    On the broker machine, run:
    ```bash
    export MQTT_BROKER=localhost  # For Windows use `set MQTT_BROKER=localhost`
-   python operator.py
+   python governor.py
    ```
+
+## Diagnosing missing feedback
+
+1. Check the commander, operator and SUT logs in that order. A queued publish means
+   Paho accepted the message locally. MQTT QoS 0 can lose messages around outages.
+   Check feedback before resending a command with side effects. There is no automatic replay.
+2. If a direct command works and `all` does not, check the operator's registered
+   clients. The operator keeps this list in memory. Each SUT registers on connection
+   and refreshes within 15 seconds while connected. Repeated registrations get a
+   fresh ACK. Allow for the refresh after restarting the operator. The list can also
+   include offline clients.
+3. If the SUT logs queued commands but no result, check its current command and
+   pending count. Each SUT runs one job at a time. The example pipelines schedule
+   thirteen 60-second loads per SUT, so a later command can wait about 13 minutes.
+   Pipeline delays space out publications and do not wait for completion.
+4. Give each running SUT its own `CLIENT_ID`. The default is `client1`.
+   Check for publish failures, rejected messages and feedback file errors in the logs.
 
 ## Configuration Guide
 This guide explains how to set up the configuration file (`config.ini`) and what each configuration option does.
@@ -94,7 +104,7 @@ This guide explains how to set up the configuration file (`config.ini`) and what
 
 ### [operator] Section
 
-- **registration_timeout**: The time (in seconds) to wait for clients to register. Default is `5`.
+- **registration_timeout**: Seconds to collect additional clients after the first registration. Default is `5`. Pipelines use the clients present at the end of this window. Increase it to cover the 15-second refresh interval when restarting with multiple running SUTs.
 - **enable_pipeline_mode**: Boolean option to enable or disable pipeline mode. If `True`, the defined pipelines will be executed in order. Default is `False`.
 - **enable_realtime_mode**: Boolean option to enable or disable real-time mode. If `True`, commands can be sent to clients in real-time via the terminal. Default is `True`.
 - **jsonify**: Boolean option to enable or disable JSON formatting of messages. If `True`, messages will be formatted as JSON. Default is `True`.
@@ -103,6 +113,14 @@ This guide explains how to set up the configuration file (`config.ini`) and what
 - **feedback_file**: The name of the file where feedback will be saved. Default is `feedback.txt`.
 - **receive_commands**: Boolean option to receive commands from the program that implements BaseCommander. Default is `True`.
   
+### [sut] Section
+
+- **command_timeout** sets the positive time limit per command in seconds, starting
+  when execution begins. The default is `300`, including for old config files.
+  Increase it for longer benchmarks. A timeout reports an error and discards partial
+  output. On POSIX the SUT kills the command's process group. On Windows it kills
+  the shell only. Keep jobs in the foreground and use noninteractive commands.
+
 ### [commander] Section
 **jsonify**: Boolean option to enable or disable JSON formatting of messages. If True, messages will be formatted as JSON. Default is True.
 
@@ -137,6 +155,9 @@ pipeline3 = sudo cpufreq-set -r -f 1800000; stress-ng --cpu 0 --timeout 60s --me
 
 [commander]
 jsonify = True
+
+[sut]
+command_timeout = 300
 ```
 
 ## Commander Introduction
@@ -179,6 +200,11 @@ or add new methods to handle specific types of commands.
 
 Here is an example of how you can extend the BaseCommander to create a custom commander:
 ```python
+import configparser
+import json
+import os
+import time
+
 from commander import BaseCommander
 
 class CustomCommander(BaseCommander):
@@ -220,3 +246,23 @@ if __name__ == '__main__':
 
 The BaseCommander provides a flexible and extensible way to manage command execution and feedback in a distributed system, 
 making it a valuable tool for system operators and developers.
+
+## Verification
+
+Run from the repository root with Python 3.12 on Linux. The integration tests start a
+temporary aMQTT broker on loopback using an ephemeral port. They use random topics
+and restrict the test SUTs to numbered echo commands. The separate timeout tests
+use short local shell jobs. No benchmark or production broker is required.
+
+```sh
+python -m pip install -r requirements-test.txt
+python -m unittest discover -v
+MQTT_SOAK=1 MQTT_STRESS=1 python -m unittest discover -v
+```
+
+The full run adds three tests. The soak sends 900 commands in a burst, 660 spaced
+100 ms apart, then 90 after 65 seconds of command inactivity. Two clients produce
+2,200 expected responses across direct and broadcast traffic. Stress testing adds
+ten bursts of 600 commands and four cycles of broker loss and operator replacement.
+Checks compare client, command, output, error and multiplicity. The outage test
+checks that an offline send fails and that fresh commands work after recovery.
