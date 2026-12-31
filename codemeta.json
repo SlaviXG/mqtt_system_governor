@@ -1,0 +1,15 @@
+{
+  "@context": "https://w3id.org/codemeta/3.0",
+  "@type": "SoftwareSourceCode",
+  "name": "MQTT System Governor",
+  "description": "Coordinate benchmark workloads across Linux test devices over MQTT and collect per-device timing, output and errors. Includes a two-client loopback demo for testing network failures.",
+  "codeRepository": "https://github.com/SlaviXG/mqtt_system_governor",
+  "license": "https://spdx.org/licenses/MIT.html",
+  "programmingLanguage": "Python",
+  "operatingSystem": "Linux",
+  "applicationCategory": "Performance testing",
+  "keywords": [
+    "mqtt", "python", "embedded-linux", "edge-computing", "benchmarking",
+    "test-automation", "performance-testing", "paho-mqtt", "network-emulation", "stress-ng"
+  ]
+}
