@@ -39,6 +39,12 @@ Look for `OK` at the end. In both failure cases the commander saw no replies fro
 alpha. In one case all five jobs ran. **Check the device before retrying a job
 with side effects.** MQTT QoS 0 offers no delivery confirmation.
 
+After upgrading all three roles, type `:retry` at the commander's client ID
+prompt to reuse the last request ID. A worker with a saved result returns it.
+A worker that missed the original request can run it for the first time.
+Entering the same command manually creates a new job.
+[See the retry rules and verification results](docs/command-reliability.md).
+
 ## How a lab run works
 
 ```mermaid
@@ -56,7 +62,7 @@ flowchart TD
 - **Operator** ([`governor.py`](governor.py)) tracks registered devices, accepts terminal input
   and publishes the pipelines in [config.ini](config.ini).
 - **System under test** ([`sut.py`](sut.py)) runs one job at a time and returns timing,
-  stdout and stderr. Give each device its own `CLIENT_ID`.
+  exit status, stdout and stderr. Give each device its own `CLIENT_ID`.
 - **Commander** ([`commander.py`](commander.py)) optionally targets one client or `all` from
   a separate terminal.
 

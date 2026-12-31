@@ -20,22 +20,26 @@ connected. We recorded completion at the worker and feedback at the commander.
 Both times, the commander saw five missing replies. Only the execution record
 distinguished the failures. After reconnection both clients returned all 30
 fresh results. These counts come from a loopback simulation with MQTT QoS 0.
-The test collects completion records independently of MQTT. A normal client
-does not keep this extra record.
+The test counts completed jobs independently of MQTT. The worker also saves
+results in SQLite before publishing. With all roles upgraded and storage
+intact, use `:retry` at the commander's client ID prompt to retry the last
+request. This can start a missed job or return an existing result.
+If you see `unknown`, check the device before deciding on a new job.
+[Read the recovery rules](command-reliability.md).
 
 ## Trace one command through the lab
 
 On an isolated test setup, try a harmless command with a distinct value such
-as `echo 471`. Use the same value when comparing terminal output across roles.
+as `echo 471`. Match the command ID in brackets across the three logs.
 
 | Last observation | What it tells you | Next check |
 | --- | --- | --- |
 | Commander reports `Publish failed` | The local client rejected the publish. | Check the connection and error text before trying a fresh probe. |
 | Commander logs `Queued command` but the operator is silent | The publish was accepted locally. | Compare the broker address, `command_loader_topic`, `receive_commands` and commander format settings. |
-| Direct probes work but `all` misses a device | Broadcast routing depends on the operator's in-memory registry. | Look for `Registered client` after restarting the operator. Allow 15 seconds for connected clients to refresh. |
+| Direct probes work but `all` misses a device | A new broadcast snapshots the registry. A retry uses its saved list. | Look for `Registered client` after restarting the operator. Allow 15 seconds for connected clients to refresh. |
 | Operator logs the command but a device never queues it | Routing or delivery may have failed. | Check the unique `CLIENT_ID`, `command_topic`, connection and message format on the device. |
 | The device logs `Queued for` but has yet to log `Executing command` | Earlier jobs may still be running. | Check the pending count and current job. The timeout starts at execution. |
-| The device logged `Executing command` but no result arrived | Execution started. Its outcome is unknown. | Check local job output or other evidence of completion, publish errors and the `response_topic` subscriptions. |
+| The device logged `Executing command` but no result arrived | The worker reserved the ID and is attempting execution. | Check local job output or other evidence of completion, publish errors and the `response_topic` subscriptions. |
 
 ## How a busy worker can look disconnected
 

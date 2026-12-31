@@ -9,6 +9,15 @@ any leftover copy of `operator.py` from the application directory. That name sha
 Python's standard library and can prevent all three programs from starting.
 Install the dependencies below and restart all three roles to use registration refresh.
 
+Upgrade the commander, operator and workers together before using command IDs.
+Older versions may drop IDs or ignore the extended plain format. Give each
+worker a stable, unique `CLIENT_ID`. The names `all` and `:retry` are reserved
+regardless of case. Avoid surrounding whitespace, NUL and `|` in device IDs.
+
+Both SQLite files below use paths relative to the configuration file.
+Create their parent directories on persistent local storage and restrict
+access to the service account. See [storage and recovery](command-reliability.md#storage-and-recovery).
+
 ## Prerequisites
 
 - **Operating System**: Linux (Debian-based distributions recommended for compatibility with `cpufreq-set` and `stress-ng`
@@ -97,6 +106,9 @@ This guide explains how to set up the configuration file (`config.ini`) and what
 
 ### [operator] Section
 
+- **broadcast_path** stores the original recipients of each broadcast. The default
+  is `.mqtt-broadcasts.sqlite3`. Keep this file across operator restarts.
+
 - **registration_timeout**: Seconds to collect additional clients after the first registration. Default is `5`. Pipelines use the clients present at the end of this window. Increase it to cover the 15-second refresh interval when restarting with multiple running SUTs.
 - **enable_pipeline_mode**: Boolean option to enable or disable pipeline mode. If `True`, the defined pipelines will be executed in order. Default is `False`.
 - **enable_realtime_mode**: Boolean option to enable or disable real-time mode. If `True`, commands can be sent to clients in real-time via the terminal. Default is `True`.
@@ -108,7 +120,10 @@ This guide explains how to set up the configuration file (`config.ini`) and what
 
 ### [sut] Section
 
-- **command_timeout** sets the positive time limit per command in seconds, starting
+- **ledger_path** stores command reservations and results. The default is
+  `.mqtt-governor.sqlite3`. Keep this file across worker restarts.
+- **command_timeout** sets the time limit in seconds (greater than zero and
+  at most 2,147,483), starting
   when execution begins. The default is `300`, including for old config files.
   Increase it for longer benchmarks. A timeout reports an error and discards partial
   output. On POSIX the SUT kills the command's process group. On Windows it kills
@@ -177,7 +192,11 @@ in JSON or plain text, and it can be extended or implemented in other custom pro
 desired settings for JSON formatting.
 2. **Run the Commander**: Execute the commander.py script to start the Commander.
 3. **Send Commands**: Enter the client ID (or 'all' to send to all clients) and the command to send when prompted. The Commander will publish the command to the command_loader_topic.
-4. **Receive Feedback**: The Commander will automatically subscribe to the response_topic and print received feedback to the console.
+4. **Retry the previous request** if needed by typing `:retry` at the client ID
+   prompt in the same session. This resends the original target, command and ID.
+   It can start a job if the first attempt never reached that worker.
+   [Check the result status](command-reliability.md) before starting a fresh job.
+5. **Receive Feedback**: The Commander will automatically subscribe to the response_topic and print received feedback to the console.
 
 ### Example Usage
 

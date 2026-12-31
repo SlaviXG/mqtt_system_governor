@@ -40,6 +40,14 @@ ten bursts of 600 commands and four cycles of broker loss and operator replaceme
 Checks compare client, command, output, error and multiplicity. The outage test
 checks that an offline send fails and that fresh commands work after recovery.
 
+The [command reliability report](command-reliability.md) covers the retry,
+restart, contention and shutdown tests, plus the Lean model. To run all
+Python checks, including the network scenarios, use the following command.
+
+```sh
+MQTT_NETWORK=1 MQTT_STRESS=1 MQTT_SOAK=1 python -W error::ResourceWarning -m unittest discover -v
+```
+
 ## Network emulation
 
 Run the network tests independently.
@@ -57,8 +65,9 @@ individual IP packet loss or TCP retransmission.
 
 [Network checks](../tests/test_network.py) count executions at each client and
 match replies by device, numbered command, output and error. A missing reply is
-expected only in the two deliberate fault phases. The test fails if a client
-replays one of those commands when the link returns.
+expected when the relay cuts the return path or a client is offline. Reconnection
+alone must leave those jobs alone. A separate test explicitly retries a completed
+job by ID after losing the reply and checks that the execution count stays at one.
 
 ### Sample measurements
 
@@ -66,14 +75,15 @@ The following values came from one Linux loopback run with Python 3.12,
 Paho 2.1.0 and aMQTT 0.12.2. Each phase sent a burst of 60 broadcasts.
 Each device answered all 60. The 95th percentile measures time from the
 commander's send call to its receipt of feedback. It includes queueing and
-command execution. Host load and TCP buffering affect the numbers.
+command execution, the broadcast database and durable worker writes. Host
+load, disk speed and TCP buffering affect the numbers.
 
 | Alpha link profile | Alpha p95 | Beta p95 |
 | --- | ---: | ---: |
-| Relay with no added delay | 142 ms | 154 ms |
-| 100 ms each way with ±30 ms jitter | 394 ms | 129 ms |
-| Same delay capped at 4,096 bytes/s each way | 2,996 ms | 127 ms |
-| Relay restored | 217 ms | 167 ms |
+| Relay with no added delay | 436 ms | 427 ms |
+| 100 ms each way with ±30 ms jitter | 594 ms | 394 ms |
+| Same delay capped at 4,096 bytes/s each way | 4,316 ms | 337 ms |
+| Relay restored | 498 ms | 446 ms |
 
 The same network checks passed with Paho 2.0.0 and 2.2.0. The measurements
 describe simulated conditions on one host. Real device performance and
