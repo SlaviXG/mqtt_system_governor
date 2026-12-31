@@ -1,11 +1,13 @@
 import argparse
-import paho.mqtt.client as mqtt
 import configparser
 import os
-import json
 import time
-from threading import Lock
+from threading import Event, Lock
+
+import paho.mqtt.client as mqtt
+
 import color_log
+from mqtt_common import decode_command, encode_command, publish
 
 
 class Operator:
@@ -26,7 +28,7 @@ class Operator:
                  save_feedback: bool,
                  feedback_file: str,
                  receive_commands: bool,
-                 *args, **kwargs):
+                 *args, loader_jsonify=True, **kwargs):
         super().__init__(*args, **kwargs)
         self._broker = broker
         self._port = port
@@ -46,12 +48,17 @@ class Operator:
         self._receive_commands = receive_commands
         color_log.enable_color_logging(self._colorlog)
         self._clients = set()
-        self._client = mqtt.Client()
+        self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         self._client.on_connect = self.on_connect
         self._client.on_message = self.on_message
         self._lock = Lock()
+        self._first_registration = Event()
+        self._loader_jsonify = loader_jsonify
 
-    def on_connect(self, client, userdata, flags, rc):
+    def on_connect(self, client, userdata, flags, rc, properties=None):
+        if rc != 0:
+            color_log.log_error(f"Connection failed with code {rc}")
+            return
         color_log.log_info(f"Connected with result code {rc}")
         self._client.subscribe(self._registration_topic)
         self._client.subscribe(self._response_topic)
@@ -60,110 +67,101 @@ class Operator:
 
     def on_message(self, client, userdata, msg):
         topic = msg.topic
-        payload = msg.payload.decode()
+        try:
+            payload = msg.payload.decode()
+        except UnicodeDecodeError as exc:
+            color_log.log_error(f"Ignoring invalid UTF-8 on {topic}: {exc}")
+            return
 
         if topic == self._registration_topic:
+            if not payload.strip():
+                return
             with self._lock:
-                if payload not in self._clients:
-                    self._clients.add(payload)
-                    color_log.log_info(f"Registered client: {payload}")
-                    self._client.publish(self._ack_topic, payload)
+                new = payload not in self._clients
+                self._clients.add(payload)
+            self._first_registration.set()
+            if new:
+                color_log.log_info(f"Registered client: {payload}")
+            # A lost ACK or a restarted client must be able to retry.
+            publish(client, self._ack_topic, payload)
         elif topic == self._response_topic:
             color_log.log_info(f"Received feedback:\n{payload}")
             if self._save_feedback:
-                self.save_feedback_to_file(payload)
-        elif topic == self._command_loader_topic:
+                try:
+                    self.save_feedback_to_file(payload)
+                except (OSError, UnicodeError) as exc:
+                    color_log.log_error(f"Cannot save feedback: {exc}")
+        elif topic == self._command_loader_topic and self._receive_commands:
             self.handle_command_loader(payload)
 
     def handle_command_loader(self, payload):
         try:
-            command_data = json.loads(payload)
-            client_id = command_data.get('client_id')
-            command = command_data.get('command')
-            if client_id and command:
-                if client_id.lower() == 'all':
-                    self.send_command_to_all_clients(command)
-                else:
-                    self.send_command_to_client(client_id, command)
-            else:
-                color_log.log_error("Invalid command format")
-        except json.JSONDecodeError as e:
-            color_log.log_error(f"Failed to decode JSON: {e}")
+            client_id, command = decode_command(payload, self._loader_jsonify)
+        except (ValueError, RecursionError) as exc:
+            color_log.log_error(f"Ignoring invalid command: {exc}")
+            return
+        if client_id.lower() == 'all':
+            self.send_command_to_all_clients(command)
+        else:
+            self.send_command_to_client(client_id, command)
+
+    def _client_snapshot(self):
+        with self._lock:
+            return tuple(self._clients)
 
     def send_command_to_all_clients(self, command):
-        with self._lock:
-            for client_id in self._clients:
-                self.send_command_to_client(client_id, command)
+        clients = self._client_snapshot()
+        if not clients:
+            color_log.log_warning("No registered clients, command skipped")
+        for client_id in clients:
+            self.send_command_to_client(client_id, command)
 
     def send_command_to_client(self, client_id, command):
-        color_log.log_warning(f"Published command to {client_id}: {command}")
-        if self._jsonify:
-            message = json.dumps({"client_id": client_id, "command": command})
-        else:
-            message = f"{client_id}|{command}"
-        self._client.publish(self._command_topic, message)
+        message = encode_command(client_id, command, self._jsonify)
+        if publish(self._client, self._command_topic, message):
+            color_log.log_warning(f"Queued command for {client_id}: {command}")
 
     def save_feedback_to_file(self, feedback: str):
-        with open(self._feedback_file, 'a') as f:
+        with open(self._feedback_file, 'a', encoding='utf-8') as f:
             f.write(feedback + '\n')
 
     def run(self):
         self._client.connect(self._broker, self._port, keepalive=60)
         self._client.loop_start()
+        try:
+            color_log.log_info("Waiting for clients to register...")
+            self._first_registration.wait()
+            time.sleep(self._registration_timeout)
+            color_log.log_info(f"Registered clients: {', '.join(self._client_snapshot())}")
 
-        last_registration_time = time.time()
-        color_log.log_info("Waiting for clients to register...")
-        while True:
-            with self._lock:
-                if self._clients:
-                    if time.time() - last_registration_time > self._registration_timeout:
-                        break
-                else:
-                    last_registration_time = time.time()
-
-        color_log.log_info(f"Registered clients: {', '.join(self._clients)}")
-
-        if self._pipeline_mode:
-            self.run_pipelines()
-
-        if self._realtime_mode:
-            self.run_realtime_mode()
-
-        input("Press Enter to exit...\n")
-
-        self._client.loop_stop()
-        self._client.disconnect()
+            if self._pipeline_mode:
+                self.run_pipelines()
+            if self._realtime_mode:
+                self.run_realtime_mode()
+            input("Press Enter to exit...\n")
+        finally:
+            self._client.disconnect()
+            self._client.loop_stop()
 
     def run_pipelines(self):
         color_log.log_info("Running pipelines...")
-        with self._lock:
-            for pipeline_name, pipeline_commands in self._pipelines.items():
-                for client_id in self._clients:
-                    for command in pipeline_commands.split(';'):
-                        command_message = command.strip()
-                        if self._jsonify:
-                            message = json.dumps({"client_id": client_id, "command": command_message})
-                        else:
-                            message = f"{client_id}|{command_message}"
-                        self._client.publish(self._command_topic, message)
-                        color_log.log_warning(f"Published command to {client_id}: {command_message}")
-                        time.sleep(1)  # Add a delay to ensure commands are processed sequentially
+        # Keep the initial cohort. Never sleep while holding the callback lock.
+        clients = self._client_snapshot()
+        for pipeline in self._pipelines.values():
+            for client_id in clients:
+                for command in pipeline.split(';'):
+                    if command.strip():
+                        self.send_command_to_client(client_id, command.strip())
+                        time.sleep(1)
 
     def run_realtime_mode(self):
         color_log.log_info("Entering real-time command mode...")
         while True:
-            command = input("Enter command to send to all clients (or 'exit' to quit): \n")
+            command = input("Enter command to send to all clients (or 'exit' to quit): \n").strip()
             if command.lower() == 'exit':
                 break
-            with self._lock:
-                for client_id in self._clients:
-                    command_message = command.strip()
-                    if self._jsonify:
-                        message = json.dumps({"client_id": client_id, "command": command_message})
-                    else:
-                        message = f"{client_id}|{command_message}"
-                    self._client.publish(self._command_topic, message)
-                    color_log.log_warning(f"Published command to {client_id}: {command_message}")
+            if command:
+                self.send_command_to_all_clients(command)
 
 
 if __name__ == '__main__':
@@ -204,5 +202,6 @@ if __name__ == '__main__':
                         colorlog,
                         save_feedback,
                         feedback_file,
-                        receive_commands)
+                        receive_commands,
+                        loader_jsonify=config.getboolean('commander', 'jsonify', fallback=True))
     operator.run()

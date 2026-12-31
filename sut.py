@@ -1,14 +1,18 @@
 import argparse
-import paho.mqtt.client as mqtt
 import configparser
-import subprocess
-import os
-import time
 import json
-from queue import Queue, Empty
-from threading import Thread, Event
-from datetime import datetime
+import math
+import os
+import signal
+import subprocess
+import time
+from queue import Queue
+from threading import Event, Lock, Thread
+
+import paho.mqtt.client as mqtt
+
 import color_log
+from mqtt_common import decode_command, publish
 
 
 class SUT:
@@ -21,8 +25,11 @@ class SUT:
                  ack_topic: str,
                  jsonify: bool,
                  colorlog: bool,
-                 *args, **kwargs):
+                 *args, command_timeout=300, **kwargs):
         super().__init__(*args, **kwargs)
+        if not math.isfinite(command_timeout) or command_timeout <= 0:
+            raise ValueError("command_timeout must be positive and finite")
+        self._command_timeout = command_timeout
         self._client_id = client_id
         self._broker = broker
         self._port = port
@@ -33,124 +40,145 @@ class SUT:
         self._jsonify = jsonify
         self._colorlog = colorlog
         color_log.enable_color_logging(self._colorlog)
-        self._client = mqtt.Client(client_id=client_id)
+        self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
         self._client.on_connect = self.on_connect
         self._client.on_message = self.on_message
         self._command_queue = Queue()
         self._stop_event = Event()
         self._ack_received = Event()
 
-        # Start the command processing thread
+        self._registration_due = Event()
+        self._process_lock = Lock()
+        self._process = None
         self._worker_thread = Thread(target=self._process_commands)
-        self._worker_thread.start()
-
-        # Start the registration thread
         self._registration_thread = Thread(target=self._send_registration)
-        self._registration_thread.start()
 
-    def on_connect(self, client, userdata, flags, rc):
-        if rc == 0:
-            color_log.log_info(f"Connected successfully to {self._broker}:{self._port}")
-            self._client.subscribe(self._command_topic)
-            self._client.subscribe(self._ack_topic)
-        else:
+    def on_connect(self, client, userdata, flags, rc, properties=None):
+        if rc != 0:
             color_log.log_error(f"Connection failed with code {rc}")
+            return
+        color_log.log_info(f"Connected successfully to {self._broker}:{self._port}")
+        client.subscribe(self._command_topic)
+        client.subscribe(self._ack_topic)
+        self._ack_received.clear()
+        self._registration_due.set()
 
     def on_message(self, client, userdata, msg):
-        message = msg.payload.decode()
-        if msg.topic == self._ack_topic:
-            if message == self._client_id:
-                color_log.log_info(f"Received acknowledgment for {self._client_id}")
-                self._ack_received.set()
-        else:
-            if self._jsonify:
-                try:
-                    data = json.loads(message)
-                    msg_client_id = data['client_id']
-                    command = data['command']
-                except json.JSONDecodeError as e:
-                    color_log.log_error(f"Failed to decode JSON message: {e}")
-                    return
-            else:
-                msg_client_id, command = message.split('|', 1)
+        try:
+            message = msg.payload.decode()
+            if msg.topic == self._ack_topic:
+                if message == self._client_id:
+                    self._ack_received.set()
+                return
+            if msg.topic != self._command_topic:
+                return
+            msg_client_id, command = decode_command(message, self._jsonify)
+        except (ValueError, RecursionError) as exc:
+            color_log.log_error(f"Ignoring invalid message on {msg.topic}: {exc}")
+            return
 
-            if msg_client_id == self._client_id:
-                color_log.log_warning(f"Received command for {self._client_id}: {command}")
-                self._command_queue.put(command)
+        if msg_client_id == self._client_id and not self._stop_event.is_set():
+            self._command_queue.put(command)
+            color_log.log_warning(f"Queued for {self._client_id}: {command} "
+                                  f"(pending: {self._command_queue.qsize()})")
+
+    RETRY_SECONDS = 5
+    REFRESH_SECONDS = 15
 
     def _send_registration(self):
-        time.sleep(0.5)  # Wait for starting execution of other threads
-        while not self._ack_received.is_set():
-            self._client.publish(self._registration_topic, self._client_id)
-            color_log.log_info(f"Sent registration for {self._client_id}")
-            time.sleep(5)  # Wait before resending registration
+        # A new operator has no registry even if this MQTT session never dropped.
+        delay = None
+        while not self._stop_event.is_set():
+            self._registration_due.wait(delay)
+            self._registration_due.clear()
+            if self._stop_event.is_set():
+                return
+            if not self._client.is_connected():
+                delay = None
+                continue
+            acknowledged = self._ack_received.is_set()
+            self._ack_received.clear()
+            sent = publish(self._client, self._registration_topic, self._client_id)
+            delay = self.REFRESH_SECONDS if sent and acknowledged else self.RETRY_SECONDS
+
+    @staticmethod
+    def _kill_process(process):
+        try:
+            if os.name == "posix":
+                # The shell and its children may all hold the output pipes open.
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except ProcessLookupError:
+            pass
+
+    def _execute(self, command):
+        with self._process_lock:
+            if self._stop_event.is_set():
+                return "", "Stopped"
+            self._process = process = subprocess.Popen(
+                command, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, errors="replace",
+                start_new_session=(os.name == "posix"))
+        try:
+            with process:
+                try:
+                    return process.communicate(timeout=self._command_timeout)
+                except subprocess.TimeoutExpired:
+                    self._kill_process(process)
+                    process.wait()
+                    return "", f"Command timed out after {self._command_timeout:g} seconds"
+        finally:
+            with self._process_lock:
+                self._process = None
 
     def _process_commands(self):
-        while not self._stop_event.is_set():
+        while True:
+            command = self._command_queue.get()
             try:
-                command = self._command_queue.get(timeout=1)  # Non-blocking get with timeout
-            except Empty:
-                continue  # Loop again if no command is received
-            if command is None:
-                break
-            color_log.log_info(f"Executing command: {command}")
-            try:
-                start_time = datetime.now()
-                start_unix = start_time.timestamp()
-                result = subprocess.run(command, shell=True, capture_output=True, text=True)
-                end_time = datetime.now()
-                end_unix = end_time.timestamp()
-                output = result.stdout
-                error = result.stderr
-                feedback = {
-                    "client_id": self._client_id,
-                    "command": command,
-                    "start_time": f"{start_unix}",
-                    "end_time": f"{end_unix}",
-                    "output": output,
-                    "error": error if error else 'None'
-                } if self._jsonify else (
-                    f"Client: {self._client_id}\n"
-                    f"Command: {command}\n"
-                    f"Start Time: {start_unix}\n"
-                    f"End Time: {end_unix}\n"
-                    f"Output: {output}\n"
-                    f"Error: {error if error else 'None'}"
-                )
-                self._client.publish(self._response_topic, json.dumps(feedback) if self._jsonify else feedback)
-            except Exception as e:
-                end_time = datetime.now()
-                end_unix = end_time.timestamp()
-                error_feedback = {
-                    "client_id": self._client_id,
-                    "command": command,
-                    "start_time": f"{start_unix}",
-                    "end_time": f"{end_unix}",
-                    "error": f"Failed to execute command: {e}"
-                } if self._jsonify else (
-                    f"Client: {self._client_id}\n"
-                    f"Command: {command}\n"
-                    f"Start Time: {start_unix}\n"
-                    f"End Time: {end_unix}\n"
-                    f"Error: Failed to execute command: {e}"
-                )
-                self._client.publish(self._response_topic,
-                                     json.dumps(error_feedback) if self._jsonify else error_feedback)
-            self._command_queue.task_done()
+                if command is None or self._stop_event.is_set():
+                    return
+                color_log.log_info(f"Executing command: {command}")
+                start = time.time()
+                try:
+                    output, error = self._execute(command)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    output, error = "", f"Failed to execute command: {exc}"
+                end = time.time()
+                if self._jsonify:
+                    feedback = json.dumps({
+                        "client_id": self._client_id, "command": command,
+                        "start_time": str(start), "end_time": str(end),
+                        "output": output, "error": error or "None",
+                    })
+                else:
+                    feedback = (
+                        f"Client: {self._client_id}\nCommand: {command}\n"
+                        f"Start Time: {start}\nEnd Time: {end}\n"
+                        f"Output: {output}\nError: {error or 'None'}"
+                    )
+                publish(self._client, self._response_topic, feedback)
+            finally:
+                self._command_queue.task_done()
 
     def run(self):
         color_log.log_info(f"Attempting to connect to broker at {self._broker}:{self._port}")
-        try:
-            self._client.connect(self._broker, self._port, 60)
-        except Exception as e:
-            color_log.log_error(f"Connection to broker failed: {e}")
+        self._client.connect_async(self._broker, self._port, 60)
         self._client.loop_start()
+        self._worker_thread.start()
+        self._registration_thread.start()
 
     def stop(self):
         self._stop_event.set()
+        self._registration_due.set()
         self._command_queue.put(None)
-        self._worker_thread.join()
-        self._registration_thread.join()
+        with self._process_lock:
+            if self._process is not None:
+                self._kill_process(self._process)
+        for thread in (self._worker_thread, self._registration_thread):
+            if thread.is_alive():
+                thread.join()
+        self._client.disconnect()
         self._client.loop_stop()
 
 
@@ -170,8 +198,13 @@ if __name__ == '__main__':
     jsonify = config.getboolean('operator', 'jsonify')
     colorlog = config.getboolean('operator', 'colorlog')
     client_id = os.getenv('CLIENT_ID') or 'client1'  # Default to 'client1' if CLIENT_ID not set
-    sut = SUT(client_id, broker, port, command_topic, response_topic, registration_topic, ack_topic, jsonify, colorlog)
+    timeout = config.getfloat('sut', 'command_timeout', fallback=300)
+    sut = SUT(client_id, broker, port, command_topic, response_topic, registration_topic,
+              ack_topic, jsonify, colorlog, command_timeout=timeout)
     try:
         sut.run()
+        sut._stop_event.wait()
     except KeyboardInterrupt:
+        pass
+    finally:
         sut.stop()

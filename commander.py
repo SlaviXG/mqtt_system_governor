@@ -1,9 +1,12 @@
 import argparse
-import paho.mqtt.client as mqtt
 import configparser
-import os
 import json
+import os
 import time
+
+import paho.mqtt.client as mqtt
+
+from mqtt_common import encode_command, publish
 
 
 class BaseCommander:
@@ -18,21 +21,28 @@ class BaseCommander:
         self._command_loader_topic = command_loader_topic
         self._response_topic = response_topic
         self._jsonify = jsonify
-        self._client = mqtt.Client()
+        self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         self._client.on_connect = self.on_connect
         self._client.on_message = self.on_message
 
-    def on_connect(self, client, userdata, flags, rc):
+    def on_connect(self, client, userdata, flags, rc, properties=None):
+        if rc != 0:
+            print(f"Connection failed with code {rc}")
+            return
         print(f"Connected with result code {rc}")
         self._client.subscribe(self._response_topic)
 
     def on_message(self, client, userdata, msg):
-        feedback = msg.payload.decode()
+        try:
+            feedback = msg.payload.decode()
+        except UnicodeDecodeError as exc:
+            print(f"Ignoring invalid feedback: {exc}")
+            return
         if self._jsonify:
             try:
                 feedback = json.loads(feedback)
                 print(f"Received feedback:\n{json.dumps(feedback, indent=2)}")
-            except json.JSONDecodeError as e:
+            except (ValueError, RecursionError) as e:
                 print(f"Failed to decode JSON feedback: {e}\nRaw feedback: {feedback}")
         else:
             print(f"Received feedback:\n{feedback}")
@@ -42,18 +52,17 @@ class BaseCommander:
         self._client.loop_start()
 
     def disconnect(self):
-        self._client.loop_stop()
         self._client.disconnect()
+        self._client.loop_stop()
 
     def send_command(self, client_id, command):
         if client_id.lower() == 'all':
             client_id = 'all'
-        if self._jsonify:
-            message = json.dumps({"client_id": client_id, "command": command})
-        else:
-            message = f"{client_id}|{command}"
-        self._client.publish(self._command_loader_topic, message)
-        print(f"Sent command to {client_id}: {command}")
+        message = encode_command(client_id, command, self._jsonify)
+        if not publish(self._client, self._command_loader_topic, message):
+            return False
+        print(f"Queued command for {client_id}: {command}")
+        return True
 
 
 def init_commander(config_path: os.path) -> BaseCommander:
