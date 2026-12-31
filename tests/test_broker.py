@@ -46,7 +46,7 @@ class EchoOnlySUT(SUT):
         return super()._execute(command)
 
 
-class BrokerTests(unittest.TestCase):
+class BrokerFixture(unittest.TestCase):
     def start_broker(self, port=0):
         reader, writer = multiprocessing.Pipe(duplex=False)
         process = multiprocessing.get_context("spawn").Process(
@@ -103,12 +103,15 @@ class BrokerTests(unittest.TestCase):
         self.until(self.sender._client.is_connected, "commander connection")
         self.nodes = {}
         for name in ("alpha", "beta"):
-            node = EchoOnlySUT(name, "127.0.0.1", self.port, *self.topics[:4], True, False)
+            node = self.make_node(name)
             self.nodes[name] = node
             node.run()
             self.addCleanup(node.stop)
         self.ready()
         self.sequence = 0
+
+    def make_node(self, name):
+        return EchoOnlySUT(name, "127.0.0.1", self.port, *self.topics[:4], True, False)
 
     def ready(self):
         self.until(
@@ -121,6 +124,8 @@ class BrokerTests(unittest.TestCase):
             21,
         )
 
+
+class BrokerTests(BrokerFixture):
     def batch(self, count, pause=0):
         expected = Counter()
         for _ in range(count):
